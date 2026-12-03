@@ -83,33 +83,101 @@ class SetupKeyModal(discord.ui.Modal, title="Configure Your BYOK LLM Key"):
         )
 
 
+class AnswerModal(discord.ui.Modal, title="Your Answer"):
+    user_answer = discord.ui.TextInput(
+        label="Explain in your own words",
+        style=discord.TextStyle.paragraph,
+        placeholder="Type your answer here...",
+        max_length=1000,
+    )
+
+    def __init__(self, card: dict, creds: dict):
+        super().__init__()
+        self.card = card
+        self.creds = creds
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        prompt = (
+            "Grade the student's answer against the reference answer. Return ONLY valid JSON:\n"
+            '{"score": 0-5, "feedback": "Concise 2-3 sentence review of what was right, what was missing, and the key takeaway."}\n\n'
+            f"Question: {self.card['question']}\n"
+            f"Reference Answer (p.{self.card['page_num']}): {self.card['answer']}\n"
+            f"Student Answer: {self.user_answer.value.strip()}"
+        )
+        raw = await chat_completion(
+            self.creds["provider"],
+            self.creds["api_key"],
+            [{"role": "user", "content": prompt}],
+            model=self.creds["model"],
+            max_tokens=350,
+        )
+        cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            graded = json.loads(cleaned)
+            score = max(0, min(5, int(graded.get("score", 3))))
+            feedback = graded.get("feedback", raw)
+        except Exception:
+            score = 3
+            feedback = raw[:500]
+
+        res = db.review_card_sm2(self.card["id"], quality=score)
+        badge = "✅" if score >= 3 else "🔁"
+        await interaction.followup.send(
+            f"{badge} **Score: {score}/5 — {self.card['concept']}** *(p.{self.card['page_num']})*\n"
+            f"**Your answer:** {self.user_answer.value.strip()[:300]}\n"
+            f"**Review:** {feedback}\n"
+            f"*Next SM-2 review in **{res['interval_days']} day(s)**.*"
+        )
+
+
 class QuizView(discord.ui.View):
-    def __init__(self, card: dict):
+    def __init__(self, card: dict, creds: dict):
         super().__init__(timeout=300)
         self.card = card
+        self.creds = creds
+
+    @discord.ui.button(label="Type Answer ✍️", style=discord.ButtonStyle.primary)
+    async def type_answer(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(AnswerModal(self.card, self.creds))
 
     @discord.ui.button(label="Show Answer", style=discord.ButtonStyle.secondary)
     async def show_answer(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.send_message(
-            f"**Answer ({self.card['concept']}, p.{self.card['page_num']}):**\n{self.card['answer']}",
+            f"**Reference Answer ({self.card['concept']}, p.{self.card['page_num']}):**\n{self.card['answer']}",
             ephemeral=True,
         )
 
-    @discord.ui.button(label="Got It ✓", style=discord.ButtonStyle.success)
-    async def got_it(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
-        res = db.review_card_sm2(self.card["id"], quality=5)
-        await interaction.response.edit_message(
-            content=f"✅ Mastered **{self.card['concept']}**! Next SM-2 review in **{res['interval_days']} day(s)**.",
-            view=None,
-        )
 
-    @discord.ui.button(label="Review Soon ↻", style=discord.ButtonStyle.danger)
-    async def review_soon(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
-        res = db.review_card_sm2(self.card["id"], quality=1)
-        await interaction.response.edit_message(
-            content=f"🔁 Queued **{self.card['concept']}** for re-review in **{res['interval_days']} day**.",
-            view=None,
-        )
+class McqView(discord.ui.View):
+    def __init__(self, card: dict, options: list[str], correct_idx: int, explanation: str):
+        super().__init__(timeout=300)
+        self.card = card
+        self.options = options
+        self.correct_idx = correct_idx
+        self.explanation = explanation
+        labels = ["A", "B", "C", "D"]
+        for idx, _ in enumerate(options[:4]):
+            btn = discord.ui.Button(label=labels[idx], style=discord.ButtonStyle.primary)
+            btn.callback = self._make_cb(idx)
+            self.add_item(btn)
+
+    def _make_cb(self, chosen: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            is_right = chosen == self.correct_idx
+            res = db.review_card_sm2(self.card["id"], quality=5 if is_right else 1)
+            letters = ["A", "B", "C", "D"]
+            verdict = f"✅ **Correct ({letters[chosen]})!**" if is_right else f"❌ **Picked {letters[chosen]} — Correct is {letters[self.correct_idx]}**"
+            await interaction.response.edit_message(
+                content=(
+                    f"{verdict} — **{self.card['concept']}** *(p.{self.card['page_num']})*\n"
+                    f"**Why:** {self.explanation}\n"
+                    f"*Next SM-2 review in **{res['interval_days']} day(s)**.*"
+                ),
+                view=None,
+            )
+
+        return callback
 
 
 @bot.event
@@ -166,7 +234,7 @@ async def learn(interaction: discord.Interaction, pdf: discord.Attachment) -> No
     lines = [f"📘 **Indexed `{pdf.filename}`** ({len(pages)} sections, {len(quiz)} quiz cards)\n**Study Roadmap:**"]
     for item in roadmap[:6]:
         lines.append(f"**{item.get('step', '•')}. {item.get('concept', '')}** — {item.get('summary', '')}")
-    lines.append("\nRun `/teach <topic>` to learn a concept or `/quiz` to test yourself!")
+    lines.append("\nRun `/teach <topic>`, `/quiz open`, or `/quiz mcq`!")
     await interaction.followup.send("\n".join(lines)[:1950])
 
 
@@ -213,15 +281,59 @@ async def teach(interaction: discord.Interaction, topic: str) -> None:
     await interaction.followup.send(reply[:1950])
 
 
-@bot.tree.command(name="quiz", description="Practice active recall with SM-2 spaced repetition")
-async def quiz(interaction: discord.Interaction) -> None:
+@bot.tree.command(name="quiz", description="Practice active recall: type your own answer or pick A/B/C/D multiple choice")
+@app_commands.describe(mode="Choose 'open' (type answer & get graded) or 'mcq' (A/B/C/D choices)")
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="Open Answer (Type & Get Graded)", value="open"),
+        app_commands.Choice(name="Multiple Choice (A/B/C/D)", value="mcq"),
+    ]
+)
+async def quiz(interaction: discord.Interaction, mode: str = "open") -> None:
+    creds = db.get_key(_tenant_id(interaction))
+    if not creds:
+        await interaction.response.send_message("Run `/setup-key` first.", ephemeral=True)
+        return
     card = db.get_due_card(_tenant_id(interaction))
     if not card:
         await interaction.response.send_message("No quiz cards yet—upload a PDF with `/learn` first!", ephemeral=True)
         return
+
+    if mode == "mcq":
+        await interaction.response.defer()
+        prompt = (
+            "Turn this flashcard into a crisp 4-option multiple-choice question. Return ONLY valid JSON:\n"
+            '{"question": "...", "options": ["...", "...", "...", "..."], "correct_index": 0, "explanation": "..."}\n\n'
+            f"Concept: {card['concept']}\nQuestion: {card['question']}\nReference Answer: {card['answer']}"
+        )
+        raw = await chat_completion(
+            creds["provider"], creds["api_key"], [{"role": "user", "content": prompt}], model=creds["model"], max_tokens=500
+        )
+        cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            mcq = json.loads(cleaned)
+            opts = mcq["options"][:4]
+            c_idx = int(mcq["correct_index"])
+            expl = mcq["explanation"]
+            q_text = mcq["question"]
+        except Exception:
+            await interaction.followup.send(
+                f"🧠 **Active Recall — {card['concept']}** *(p.{card['page_num']})*\n\n{card['question']}",
+                view=QuizView(card, creds),
+            )
+            return
+
+        letters = ["A", "B", "C", "D"]
+        opts_txt = "\n".join(f"**{letters[i]}.** {opt}" for i, opt in enumerate(opts))
+        await interaction.followup.send(
+            f"🧠 **MCQ — {card['concept']}** *(p.{card['page_num']})*\n\n{q_text}\n\n{opts_txt}",
+            view=McqView(card, opts, c_idx, expl),
+        )
+        return
+
     await interaction.response.send_message(
         f"🧠 **Active Recall — {card['concept']}** *(p.{card['page_num']})*\n\n{card['question']}",
-        view=QuizView(card),
+        view=QuizView(card, creds),
     )
 
 
