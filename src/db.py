@@ -78,10 +78,14 @@ class GuruDB:
                     repetitions INTEGER NOT NULL DEFAULT 0,
                     interval_days INTEGER NOT NULL DEFAULT 1,
                     ease_factor REAL NOT NULL DEFAULT 2.5,
-                    next_review_at INTEGER NOT NULL DEFAULT 0
+                    next_review_at INTEGER NOT NULL DEFAULT 0,
+                    last_shown_at INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(quiz_cards)").fetchall()}
+            if "last_shown_at" not in cols:
+                c.execute("ALTER TABLE quiz_cards ADD COLUMN last_shown_at INTEGER NOT NULL DEFAULT 0")
 
     def save_key(self, tenant_id: str, provider: str, raw_key: str, model: str) -> None:
         token = self.fernet.encrypt(raw_key.strip().encode()).decode()
@@ -166,19 +170,31 @@ class GuruDB:
                     (doc_id, tenant_id, card["concept"], card["question"], card["answer"], int(card.get("page_num", 1)), now),
                 )
 
-    def get_due_card(self, tenant_id: str, doc_id: Optional[int] = None) -> Optional[dict]:
+    def get_due_card(self, tenant_id: str, doc_id: Optional[int] = None, exclude_id: Optional[int] = None) -> Optional[dict]:
+        now = int(time.time())
         with self._conn() as c:
+            where = ["tenant_id = ?"]
+            params: list = [tenant_id]
             if doc_id:
+                where.append("doc_id = ?")
+                params.append(doc_id)
+            if exclude_id:
+                where.append("id != ?")
+                params.append(exclude_id)
+            sql = (
+                f"SELECT * FROM quiz_cards WHERE {' AND '.join(where)} "
+                f"ORDER BY (next_review_at <= ?) DESC, last_shown_at ASC, next_review_at ASC, id ASC LIMIT 1"
+            )
+            row = c.execute(sql, [*params, now]).fetchone()
+            if not row and exclude_id:
                 row = c.execute(
-                    "SELECT * FROM quiz_cards WHERE tenant_id = ? AND doc_id = ? ORDER BY next_review_at ASC, id ASC LIMIT 1",
-                    (tenant_id, doc_id),
-                ).fetchone()
-            else:
-                row = c.execute(
-                    "SELECT * FROM quiz_cards WHERE tenant_id = ? ORDER BY next_review_at ASC, id ASC LIMIT 1",
+                    "SELECT * FROM quiz_cards WHERE tenant_id = ? ORDER BY last_shown_at ASC, id ASC LIMIT 1",
                     (tenant_id,),
                 ).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            c.execute("UPDATE quiz_cards SET last_shown_at = ? WHERE id = ?", (now, row["id"]))
+            return dict(row)
 
     def review_card_sm2(self, card_id: int, quality: int) -> dict:
         """Apply SM-2 spaced repetition algorithm (quality: 0..5). Returns updated interval_days."""
