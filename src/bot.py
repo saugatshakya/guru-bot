@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Optional
 
 import discord
 from discord import app_commands
@@ -32,6 +33,10 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 def _tenant_id(interaction: discord.Interaction) -> str:
     return f"guild:{interaction.guild_id}" if interaction.guild_id else f"user:{interaction.user.id}"
+
+
+def _active_thread_id(interaction: discord.Interaction) -> Optional[str]:
+    return str(interaction.channel.id) if isinstance(interaction.channel, discord.Thread) else None
 
 
 class SetupKeyModal(discord.ui.Modal, title="Configure Your BYOK LLM Key"):
@@ -78,7 +83,7 @@ class SetupKeyModal(discord.ui.Modal, title="Configure Your BYOK LLM Key"):
 
         db.save_key(_tenant_id(interaction), prov, self.api_key.value.strip(), chosen_model)
         await interaction.followup.send(
-            f"Saved encrypted `{prov}` key (`{chosen_model}`) for this workspace. Try `/learn` with a PDF!",
+            f"Saved encrypted `{prov}` key (`{chosen_model}`) for this workspace. Upload a PDF with `/learn`!",
             ephemeral=True,
         )
 
@@ -191,10 +196,11 @@ async def setup_key(interaction: discord.Interaction) -> None:
     await interaction.response.send_modal(SetupKeyModal())
 
 
-@bot.tree.command(name="learn", description="Upload a PDF to build a concept roadmap and active-recall quiz deck")
+@bot.tree.command(name="learn", description="Upload a PDF: creates a new study thread outside, or adds material inside a thread")
 @app_commands.describe(pdf="PDF file (research paper, chapter, notes)")
 async def learn(interaction: discord.Interaction, pdf: discord.Attachment) -> None:
-    creds = db.get_key(_tenant_id(interaction))
+    tenant = _tenant_id(interaction)
+    creds = db.get_key(tenant)
     if not creds:
         await interaction.response.send_message("Run `/setup-key` first to add your own API key.", ephemeral=True)
         return
@@ -202,6 +208,7 @@ async def learn(interaction: discord.Interaction, pdf: discord.Attachment) -> No
         await interaction.response.send_message("Please attach a `.pdf` file.", ephemeral=True)
         return
     await interaction.response.defer()
+
     pdf_bytes = await pdf.read()
     pages = extract_pdf_pages(pdf_bytes, pdf.filename)
     if not pages:
@@ -227,53 +234,81 @@ async def learn(interaction: discord.Interaction, pdf: discord.Attachment) -> No
 
     roadmap = parsed.get("roadmap", [])
     quiz = parsed.get("quiz", [])
-    doc_id = db.add_document(_tenant_id(interaction), pdf.filename, pages, json.dumps(roadmap))
-    if quiz:
-        db.add_quiz_cards(_tenant_id(interaction), doc_id, quiz)
 
-    lines = [f"📘 **Indexed `{pdf.filename}`** ({len(pages)} sections, {len(quiz)} quiz cards)\n**Study Roadmap:**"]
+    in_thread = isinstance(interaction.channel, discord.Thread)
+    if in_thread:
+        target_thread = interaction.channel
+        thread_id = str(target_thread.id)
+        doc_id = db.add_document(tenant, pdf.filename, pages, json.dumps(roadmap), thread_id=thread_id)
+        if quiz:
+            db.add_quiz_cards(tenant, doc_id, quiz, thread_id=thread_id)
+        docs = db.get_thread_docs(tenant, thread_id)
+        lines = [
+            f"📎 **Added `{pdf.filename}` to this study thread** ({len(docs)} total material(s), +{len(quiz)} quiz cards)\n**New Roadmap Additions:**"
+        ]
+        for item in roadmap[:6]:
+            lines.append(f"**{item.get('step', '•')}. {item.get('concept', '')}** — {item.get('summary', '')}")
+        lines.append("\nContinue with `/teach <topic>`, `/roadmap`, or `/quiz` right here!")
+        await interaction.followup.send("\n".join(lines)[:1950])
+        return
+
+    # Outside a thread: create a dedicated study thread for this topic
+    starter = await interaction.followup.send(
+        f"📘 **New Study Space:** `{pdf.filename}` ({len(pages)} sections, {len(quiz)} quiz cards) — jump into the thread below!",
+        wait=True,
+    )
+    thread_name = f"📘 {pdf.filename.rsplit('.', 1)[0][:90]}"
+    thread = await starter.create_thread(name=thread_name)
+    thread_id = str(thread.id)
+    doc_id = db.add_document(tenant, pdf.filename, pages, json.dumps(roadmap), thread_id=thread_id)
+    if quiz:
+        db.add_quiz_cards(tenant, doc_id, quiz, thread_id=thread_id)
+
+    lines = [f"🗺️ **Study Roadmap for `{pdf.filename}`:**"]
     for item in roadmap[:6]:
         lines.append(f"**{item.get('step', '•')}. {item.get('concept', '')}** — {item.get('summary', '')}")
-    lines.append("\nRun `/teach <topic>`, `/quiz open`, or `/quiz mcq`!")
-    await interaction.followup.send("\n".join(lines)[:1950])
+    lines.append("\nInside this thread you can:\n• Upload more PDFs with `/learn` to add material to this same topic\n• Run `/teach <topic>` or `/quiz` scoped to this thread!")
+    await thread.send("\n".join(lines)[:1950])
 
 
-@bot.tree.command(name="roadmap", description="Show the study roadmap for your latest uploaded PDF")
+@bot.tree.command(name="roadmap", description="Show the study roadmap for this thread (or latest document)")
 async def roadmap(interaction: discord.Interaction) -> None:
-    doc = db.get_latest_doc(_tenant_id(interaction))
-    if not doc:
-        await interaction.response.send_message("No PDFs indexed yet. Upload one with `/learn`!", ephemeral=True)
+    docs = db.get_thread_docs(_tenant_id(interaction), _active_thread_id(interaction))
+    if not docs:
+        await interaction.response.send_message("No PDFs indexed here yet. Upload one with `/learn`!", ephemeral=True)
         return
-    items = json.loads(doc["roadmap_json"])
-    lines = [f"🗺️ **Roadmap for `{doc['title']}`:**"]
-    for item in items:
-        lines.append(f"**{item.get('step', '•')}. {item.get('concept', '')}** — {item.get('summary', '')}")
+    lines = [f"🗺️ **Study Materials ({len(docs)}):** " + ", ".join(f"`{d['title']}`" for d in docs)]
+    for d in docs[-2:]:
+        lines.append(f"\n**`{d['title']}`:**")
+        for item in json.loads(d["roadmap_json"]):
+            lines.append(f"**{item.get('step', '•')}. {item.get('concept', '')}** — {item.get('summary', '')}")
     await interaction.response.send_message("\n".join(lines)[:1950])
 
 
-@bot.tree.command(name="teach", description="Explain a topic from your PDF using the Feynman technique with page citations")
-@app_commands.describe(topic="Concept or question from your latest PDF")
+@bot.tree.command(name="teach", description="Explain a topic from this thread's PDFs using the Feynman technique")
+@app_commands.describe(topic="Concept or question from this thread's materials")
 async def teach(interaction: discord.Interaction, topic: str) -> None:
-    creds = db.get_key(_tenant_id(interaction))
+    tenant = _tenant_id(interaction)
+    creds = db.get_key(tenant)
     if not creds:
         await interaction.response.send_message("Run `/setup-key` first.", ephemeral=True)
         return
-    doc = db.get_latest_doc(_tenant_id(interaction))
-    if not doc:
-        await interaction.response.send_message("Upload a PDF with `/learn` first.", ephemeral=True)
+    docs = db.get_thread_docs(tenant, _active_thread_id(interaction))
+    if not docs:
+        await interaction.response.send_message("No materials in this thread yet—upload a PDF with `/learn`!", ephemeral=True)
         return
     await interaction.response.defer()
-    hits = db.search_chunks(_tenant_id(interaction), doc["id"], topic, limit=5)
-    context = "\n\n".join(f"[Page {h['page_num']}] {h['content']}" for h in hits)
+    hits = db.search_chunks(tenant, topic, doc_ids=[d["id"] for d in docs], limit=6)
+    context = "\n\n".join(f"[{h['title']} · Page {h['page_num']}] {h['content']}" for h in hits)
     reply = await chat_completion(
         creds["provider"],
         creds["api_key"],
         [
             {
                 "role": "system",
-                "content": "You are Guru, a sharp Feynman-style tutor. Explain clearly with an intuition, concrete example, and cite [Page X] from the provided excerpts only.",
+                "content": "You are Guru, a sharp Feynman-style tutor. Explain clearly with an intuition, concrete example, and cite [Document · Page X] from the provided excerpts only.",
             },
-            {"role": "user", "content": f"Document: {doc['title']}\nTopic: {topic}\n\nExcerpts:\n{context}"},
+            {"role": "user", "content": f"Topic: {topic}\n\nExcerpts:\n{context}"},
         ],
         model=creds["model"],
         max_tokens=900,
@@ -281,7 +316,7 @@ async def teach(interaction: discord.Interaction, topic: str) -> None:
     await interaction.followup.send(reply[:1950])
 
 
-@bot.tree.command(name="quiz", description="Practice active recall: type your own answer or pick A/B/C/D multiple choice")
+@bot.tree.command(name="quiz", description="Practice active recall scoped to this thread's materials")
 @app_commands.describe(mode="Choose 'open' (type answer & get graded) or 'mcq' (A/B/C/D choices)")
 @app_commands.choices(
     mode=[
@@ -290,13 +325,14 @@ async def teach(interaction: discord.Interaction, topic: str) -> None:
     ]
 )
 async def quiz(interaction: discord.Interaction, mode: str = "open") -> None:
-    creds = db.get_key(_tenant_id(interaction))
+    tenant = _tenant_id(interaction)
+    creds = db.get_key(tenant)
     if not creds:
         await interaction.response.send_message("Run `/setup-key` first.", ephemeral=True)
         return
-    card = db.get_due_card(_tenant_id(interaction))
+    card = db.get_due_card(tenant, thread_id=_active_thread_id(interaction))
     if not card:
-        await interaction.response.send_message("No quiz cards yet—upload a PDF with `/learn` first!", ephemeral=True)
+        await interaction.response.send_message("No quiz cards in this thread yet—upload a PDF with `/learn`!", ephemeral=True)
         return
 
     if mode == "mcq":

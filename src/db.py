@@ -1,4 +1,3 @@
-import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -9,7 +8,7 @@ from cryptography.fernet import Fernet
 
 
 class GuruDB:
-    """Multi-tenant SQLite WAL store with Fernet-encrypted BYOK keys, FTS5 search, and SM-2 spaced repetition."""
+    """Multi-tenant, thread-scoped SQLite WAL store with Fernet BYOK keys, FTS5 search, and SM-2."""
 
     def __init__(self, db_path: str | Path, fernet_key: str):
         self.db_path = Path(db_path)
@@ -43,6 +42,7 @@ class GuruDB:
                 CREATE TABLE IF NOT EXISTS documents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     tenant_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     page_count INTEGER NOT NULL DEFAULT 0,
                     roadmap_json TEXT NOT NULL DEFAULT '[]',
@@ -52,6 +52,7 @@ class GuruDB:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
                     tenant_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
                     page_num INTEGER NOT NULL,
                     content TEXT NOT NULL
                 );
@@ -71,6 +72,7 @@ class GuruDB:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
                     tenant_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
                     concept TEXT NOT NULL,
                     question TEXT NOT NULL,
                     answer TEXT NOT NULL,
@@ -83,8 +85,12 @@ class GuruDB:
                 );
                 """
             )
-            cols = {r["name"] for r in c.execute("PRAGMA table_info(quiz_cards)").fetchall()}
-            if "last_shown_at" not in cols:
+            for tbl, col in [("documents", "thread_id"), ("chunks", "thread_id"), ("quiz_cards", "thread_id")]:
+                cols = {r["name"] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    c.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+            card_cols = {r["name"] for r in c.execute("PRAGMA table_info(quiz_cards)").fetchall()}
+            if "last_shown_at" not in card_cols:
                 c.execute("ALTER TABLE quiz_cards ADD COLUMN last_shown_at INTEGER NOT NULL DEFAULT 0")
 
     def save_key(self, tenant_id: str, provider: str, raw_key: str, model: str) -> None:
@@ -114,83 +120,104 @@ class GuruDB:
                 "model": row["model"],
             }
 
-    def add_document(self, tenant_id: str, title: str, pages: list[tuple[int, str]], roadmap_json: str) -> int:
+    def add_document(
+        self, tenant_id: str, title: str, pages: list[tuple[int, str]], roadmap_json: str, thread_id: str = ""
+    ) -> int:
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO documents (tenant_id, title, page_count, roadmap_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (tenant_id, title, len(pages), roadmap_json, int(time.time())),
+                "INSERT INTO documents (tenant_id, thread_id, title, page_count, roadmap_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (tenant_id, thread_id, title, len(pages), roadmap_json, int(time.time())),
             )
             doc_id = cur.lastrowid
             for page_num, text in pages:
                 for chunk in _chunk_text(text, max_chars=1200):
                     c.execute(
-                        "INSERT INTO chunks (doc_id, tenant_id, page_num, content) VALUES (?, ?, ?, ?)",
-                        (doc_id, tenant_id, page_num, chunk),
+                        "INSERT INTO chunks (doc_id, tenant_id, thread_id, page_num, content) VALUES (?, ?, ?, ?, ?)",
+                        (doc_id, tenant_id, thread_id, page_num, chunk),
                     )
             return int(doc_id)
 
-    def get_latest_doc(self, tenant_id: str) -> Optional[dict]:
+    def get_thread_docs(self, tenant_id: str, thread_id: Optional[str] = None) -> list[dict]:
         with self._conn() as c:
+            if thread_id:
+                rows = c.execute(
+                    "SELECT id, title, page_count, roadmap_json FROM documents WHERE tenant_id = ? AND thread_id = ? ORDER BY id ASC",
+                    (tenant_id, thread_id),
+                ).fetchall()
+                return [dict(r) for r in rows]
             row = c.execute(
                 "SELECT id, title, page_count, roadmap_json FROM documents WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
                 (tenant_id,),
             ).fetchone()
-            return dict(row) if row else None
+            return [dict(row)] if row else []
 
-    def search_chunks(self, tenant_id: str, doc_id: int, query: str, limit: int = 5) -> list[dict]:
+    def search_chunks(
+        self, tenant_id: str, query: str, doc_ids: Optional[list[int]] = None, limit: int = 5
+    ) -> list[dict]:
         terms = [t for t in "".join(ch if ch.isalnum() else " " for ch in query).split() if len(t) > 1]
         with self._conn() as c:
-            if terms:
-                fts_q = " OR ".join(terms[:8])
+            if doc_ids:
+                placeholders = ",".join("?" for _ in doc_ids)
+                if terms:
+                    fts_q = " OR ".join(terms[:8])
+                    rows = c.execute(
+                        f"""
+                        SELECT c.page_num, c.content, d.title FROM chunks_fts f
+                        JOIN chunks c ON c.id = f.rowid
+                        JOIN documents d ON d.id = c.doc_id
+                        WHERE chunks_fts MATCH ? AND c.tenant_id = ? AND c.doc_id IN ({placeholders})
+                        ORDER BY rank LIMIT ?
+                        """,
+                        (fts_q, tenant_id, *doc_ids, limit),
+                    ).fetchall()
+                    if rows:
+                        return [dict(r) for r in rows]
                 rows = c.execute(
-                    """
-                    SELECT page_num, content FROM chunks_fts
-                    WHERE chunks_fts MATCH ? AND tenant_id = ? AND doc_id = ?
-                    ORDER BY rank LIMIT ?
+                    f"""
+                    SELECT c.page_num, c.content, d.title FROM chunks c
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE c.tenant_id = ? AND c.doc_id IN ({placeholders})
+                    ORDER BY c.id ASC LIMIT ?
                     """,
-                    (fts_q, tenant_id, doc_id, limit),
+                    (tenant_id, *doc_ids, limit),
                 ).fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-            rows = c.execute(
-                "SELECT page_num, content FROM chunks WHERE tenant_id = ? AND doc_id = ? ORDER BY id ASC LIMIT ?",
-                (tenant_id, doc_id, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+                return [dict(r) for r in rows]
+            return []
 
-    def add_quiz_cards(self, tenant_id: str, doc_id: int, cards: list[dict]) -> None:
+    def add_quiz_cards(self, tenant_id: str, doc_id: int, cards: list[dict], thread_id: str = "") -> None:
         now = int(time.time())
         with self._conn() as c:
             for card in cards:
                 c.execute(
                     """
-                    INSERT INTO quiz_cards (doc_id, tenant_id, concept, question, answer, page_num, next_review_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO quiz_cards (doc_id, tenant_id, thread_id, concept, question, answer, page_num, next_review_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (doc_id, tenant_id, card["concept"], card["question"], card["answer"], int(card.get("page_num", 1)), now),
+                    (
+                        doc_id,
+                        tenant_id,
+                        thread_id,
+                        card["concept"],
+                        card["question"],
+                        card["answer"],
+                        int(card.get("page_num", 1)),
+                        now,
+                    ),
                 )
 
-    def get_due_card(self, tenant_id: str, doc_id: Optional[int] = None, exclude_id: Optional[int] = None) -> Optional[dict]:
+    def get_due_card(self, tenant_id: str, thread_id: Optional[str] = None) -> Optional[dict]:
         now = int(time.time())
         with self._conn() as c:
             where = ["tenant_id = ?"]
             params: list = [tenant_id]
-            if doc_id:
-                where.append("doc_id = ?")
-                params.append(doc_id)
-            if exclude_id:
-                where.append("id != ?")
-                params.append(exclude_id)
+            if thread_id:
+                where.append("thread_id = ?")
+                params.append(thread_id)
             sql = (
                 f"SELECT * FROM quiz_cards WHERE {' AND '.join(where)} "
-                f"ORDER BY (next_review_at <= ?) DESC, last_shown_at ASC, next_review_at ASC, id ASC LIMIT 1"
+                "ORDER BY (next_review_at <= ?) DESC, last_shown_at ASC, next_review_at ASC, id ASC LIMIT 1"
             )
             row = c.execute(sql, [*params, now]).fetchone()
-            if not row and exclude_id:
-                row = c.execute(
-                    "SELECT * FROM quiz_cards WHERE tenant_id = ? ORDER BY last_shown_at ASC, id ASC LIMIT 1",
-                    (tenant_id,),
-                ).fetchone()
             if not row:
                 return None
             c.execute("UPDATE quiz_cards SET last_shown_at = ? WHERE id = ?", (now, row["id"]))
